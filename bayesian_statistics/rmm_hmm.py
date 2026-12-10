@@ -673,7 +673,18 @@ def step_gamma_mh(rng, data: Data, st: State, pr: Prior):
 
 
 def run_chain(data: Data, pr: Prior, n_iter=10000, burn=3000, thin=4, seed=0,
-              init_labels=None, n_sm=3):
+              init_labels=None, n_sm=3, verbose=False, print_every=200):
+    """
+    This IS the Markov chain: the `for it in range(n_iter)` loop below *is*
+    MCMC running -- each pass is one more state of a single Markov chain whose
+    stationary distribution is the posterior. "Chains" in the Stan/PyMC sense
+    means running several independent copies of this loop in parallel purely
+    to cross-check convergence (R-hat etc.) -- this function runs exactly ONE
+    chain, which is why nothing printed by default: it's silent until the end,
+    not idle. Pass verbose=True to see it actually working iteration by
+    iteration (current K_n, current log-likelihood, running split-merge
+    acceptance) instead of waiting on a mystery black box for several minutes.
+    """
     rng = np.random.default_rng(seed)
     if init_labels is None:
         init_labels = rng.integers(0, min(10, pr.H), data.n)
@@ -688,6 +699,9 @@ def run_chain(data: Data, pr: Prior, n_iter=10000, burn=3000, thin=4, seed=0,
         keys += ["cat_c", "cat_sigma"]
     out = {k: [] for k in keys}
     n_acc = 0
+    if verbose:
+        print(f"[chain start] n_iter={n_iter} burn={burn} thin={thin} -- "
+              f"this is ONE Markov chain of {n_iter} Gibbs/MH sweeps, not several parallel chains")
     for it in range(n_iter):
         step_weights(rng, data, st, pr)          # u, empty components, weights, Lambda
         step_gamma_mh(rng, data, st, pr)          # gamma | rest (RW-MH)
@@ -698,6 +712,10 @@ def run_chain(data: Data, pr: Prior, n_iter=10000, burn=3000, thin=4, seed=0,
         step_hamming_report(rng, data, st, pr)    # (c, sigma) | r (categorical block, reporting)
         with np.errstate(divide="ignore"):
             ll = float(logsumexp(loglik_matrix(data, st, pr) + np.log(st.w)[None], axis=1).sum())
+        if verbose and (it % print_every == 0 or it == n_iter - 1):
+            tag = "(burn-in)" if it < burn else "(sampling)"
+            print(f"  iter {it:>5}/{n_iter} {tag}  K_n={st.M:>3}  loglik={ll:>10.1f}  "
+                  f"sm_acc_so_far={n_acc}/{(it + 1) * n_sm}  Lambda={st.Lambda:.2f}  gamma={st.gamma:.2f}")
         if it >= burn and (it - burn) % thin == 0:
             out["r"].append(np.copy(st.r))
             out["K"].append(len(np.unique(st.r)))
@@ -717,39 +735,183 @@ def run_chain(data: Data, pr: Prior, n_iter=10000, burn=3000, thin=4, seed=0,
         res[k] = [np.array([d[b] for d in out[k]]) for b in range(len(data.dims))]
     res["sm_accept_rate"] = n_acc / max(1, n_iter * n_sm)
     res["trunc_hits"] = st.trunc_hits
+    if verbose:
+        print(f"[chain end] retained {len(res['K'])} draws after burn-in+thinning")
     return res
 
 
 # =============================================================================
-# SELF-TEST -- run this file directly to check everything works together
+# PART 4: REAL-DATA LOADER  (was load_data.py)
+# =============================================================================
+# Loads dataset1/2/3.txt into the 19-variable, 6-block structure of the v6
+# report (Table 1), standardised and transformed (log or Yeo-Johnson).
+#
+# CAVEAT: these three files give rhythm only as a 2-level FA/RS flag (RITMO
+# column). The v6 report's rhythm variable has THREE levels (sinus/paroxysmal
+# AF/permanent AF: 53/11/16), which in the team's notebooks comes from a 4th
+# file ("datasetextra.csv", confirmed to exist, confirmed you don't have it)
+# carrying an AFIB column. This loader uses 2-level RITMO as a stand-in.
+
+import pandas as pd
+from scipy import stats as _stats
+
+_STEPS = ["REST", "LEG", "PEAK"]
+_STEP_VARS = ["PAWP.MEDIA", "PAWP.V.AMPL", "PVR.MEDIA", "RAP.VY", "CI"]
+_SLOPES = ["PAWP.MEDIA.CO.f.slp", "PAPM.CO.f.slp", "RAP.MEDIA.CO.f.slp", "COVO2.slp"]
+
+_BLOCKS_SPEC = {
+    "PAWP + V-wave": [("PAWP.MEDIA", "log"), ("PAWP.V.AMPL", "yj")],
+    "PVR": [("PVR.MEDIA", "yj")],
+    "RAP V-Y": [("RAP.VY", "yj")],
+    "CI": [("CI", "log")],
+    "pressure-flow slopes": [("PAWP.MEDIA.CO.f.slp", "yj"), ("PAPM.CO.f.slp", "log"),
+                              ("RAP.MEDIA.CO.f.slp", "yj")],
+    "CO/VO2 slope": [("COVO2.slp", "log")],
+}
+
+
+def _wide_patient_table(data_dir):
+    d1 = pd.read_table(f"{data_dir}/dataset1.txt")
+    d2 = pd.read_table(f"{data_dir}/dataset2.txt")
+    d3 = pd.read_table(f"{data_dir}/dataset3.txt")
+    wide = pd.concat([d1[["ID", "STEP", "SESSO", "RITMO", "PAWP.MEDIA"]],
+                       d2[["PAWP.V.AMPL", "PVR.MEDIA", "RAP.VY", "CI",
+                           "PAWP.MEDIA.CO.f.slp", "PAPM.CO.f.slp", "COVO2.slp", "BA"]],
+                       d3[["RAP.MEDIA.CO.f.slp"]]], axis=1)
+    rows = []
+    for pid, g in wide.groupby("ID"):
+        g = g.set_index("STEP")
+        if not all(s in g.index for s in _STEPS):
+            continue
+        r = {"ID": pid}
+        for v in _STEP_VARS:
+            for s in _STEPS:
+                r[f"{v}|{s}"] = g.loc[s, v]
+        for v in _SLOPES:
+            r[v] = g.loc["PEAK", v]
+        sex = g.loc["REST", "SESSO"]
+        r["SEX_M"] = 1 if sex == "M" else (0 if sex == "F" else np.nan)
+        r["BA"] = 1 if g.loc["PEAK", "BA"] == "y" else 0
+        r["RITMO"] = g.loc["REST", "RITMO"]
+        rows.append(r)
+    pat = pd.DataFrame(rows)
+    cont_cols = [f"{v}|{s}" for v in _STEP_VARS for s in _STEPS] + _SLOPES
+    pat = pat.dropna(subset=cont_cols + ["RITMO", "SEX_M"]).reset_index(drop=True)
+    return pat, cont_cols
+
+
+def _transform(pat):
+    out, info = {}, {}
+    for v, kind in [(v, kind) for spec in _BLOCKS_SPEC.values() for v, kind in spec]:
+        cols = [f"{v}|{s}" for s in _STEPS] if v in _STEP_VARS else [v]
+        X = pat[cols].to_numpy(float)
+        if kind == "log":
+            T = np.log(X)
+            info[v] = "log"
+        else:
+            lam = _stats.yeojohnson(X.ravel())[1]
+            T = _stats.yeojohnson(X, lmbda=lam)
+            info[v] = f"Yeo-Johnson (lambda={lam:.2f})"
+        mean, sd = T.mean(0), T.std(0, ddof=1)
+        for k, c in enumerate(cols):
+            out[c] = (T[:, k] - mean[k]) / sd[k]
+    return pd.DataFrame(out, index=pat.index), info
+
+
+def load_real_data(data_dir="."):
+    """Returns a dict with Xb (list of continuous blocks), cat (categorical
+    matrix), m_levels, block/cat names, patient_ids, n, transform_info."""
+    pat, cont_cols = _wide_patient_table(data_dir)
+    Xs, info = _transform(pat)
+    block_cols = {}
+    for name, spec in _BLOCKS_SPEC.items():
+        cols = []
+        for v, _ in spec:
+            cols += [f"{v}|{s}" for s in _STEPS] if v in _STEP_VARS else [v]
+        block_cols[name] = cols
+    Xb = [Xs[cols].to_numpy() for cols in block_cols.values()]
+    rhythm_map = {"RS": 0, "FA": 1}
+    cat = np.stack([
+        pat["SEX_M"].to_numpy(int),
+        pat["BA"].to_numpy(int),
+        pat["RITMO"].map(rhythm_map).to_numpy(int),
+    ], axis=1)
+    return dict(Xb=Xb, block_names=list(block_cols.keys()), block_cols=block_cols,
+                cat=cat, cat_names=["sex", "BA", "rhythm(2-level, see caveat)"],
+                m_levels=[2, 2, 2], n=len(pat), transform_info=info,
+                patient_ids=pat["ID"].to_numpy())
+
+
+# =============================================================================
+# MAIN -- run this file directly.
+#
+# If dataset1.txt/dataset2.txt/dataset3.txt are in the same folder as this
+# script, it runs the combined model on YOUR REAL DATA (with visible MCMC
+# progress) and saves the posterior draws to combined_model_real_draws.pkl.
+# Otherwise it falls back to a quick synthetic sanity check.
 # =============================================================================
 
 if __name__ == "__main__":
-    rng = np.random.default_rng(42)
-    n = 60
-    true_labels = rng.integers(0, 3, n)
-    centres = np.array([[-3.0, -3.0], [0.0, 3.0], [3.0, -1.0]])
-    X1 = centres[true_labels] + rng.standard_normal((n, 2)) * 0.5
-    X2 = rng.standard_normal((n, 1)) * 0.3 + (true_labels[:, None] == 1) * 2.0
+    import os
+    import pickle
 
-    # categorical block: 2 attributes, cluster-specific modes, 15% noise
-    true_modes = np.array([[0, 1], [1, 0], [0, 0]])
-    m_levels = [2, 2]
-    C = np.zeros((n, 2), int)
-    for j in range(2):
-        flip = rng.random(n) < 0.15
-        C[:, j] = np.where(flip, 1 - true_modes[true_labels, j], true_modes[true_labels, j])
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    has_real_data = all(os.path.exists(os.path.join(script_dir, f"dataset{k}.txt")) for k in (1, 2, 3))
 
-    print("Running a sanity-check chain: continuous + Hamming + repulsive, all combined ...")
-    data = Data(X=[X1, X2], C=C, m_levels=m_levels)
-    pr = Prior(H=15)
-    set_repulsive_hparams(pr, np.concatenate([X1, X2], axis=1))
-    print(f"(repulsive: delta={pr.delta:.3f}, alpha={pr.alpha:.4f})")
-    out = run_chain(data, pr, n_iter=800, burn=200, thin=2, seed=1)
-    print(f"retained draws: {len(out['K'])}")
-    print(f"median K_n: {np.median(out['K']):.1f} (true number of groups: 3)")
-    print(f"median M: {np.median(out['M']):.1f}")
-    print(f"split-merge acceptance rate: {out['sm_accept_rate']:.3f}")
-    print(f"truncation hits: {out['trunc_hits']} (should be 0)")
-    print(f"mean Lambda: {out['Lambda'].mean():.2f}, mean gamma: {out['gamma'].mean():.2f}")
-    print("Sanity check passed: everything runs end-to-end in one file." if len(out["K"]) > 0 else "FAILED")
+    if has_real_data:
+        print(f"Found dataset1/2/3.txt in {script_dir} -- running on your REAL data.")
+        d = load_real_data(script_dir)
+        Xb, C, m_levels = d["Xb"], d["cat"], d["m_levels"]
+        print(f"n={d['n']}  continuous dim={sum(x.shape[1] for x in Xb)}  "
+              f"cat attrs={C.shape[1]} {m_levels}")
+
+        data = Data(X=Xb, C=C, m_levels=m_levels)
+        pr = Prior(H=20)
+        set_repulsive_hparams(pr, np.concatenate(Xb, axis=1))
+        print(f"repulsive prior: delta={pr.delta:.3f} alpha={pr.alpha:.4f}")
+
+        N_ITER, BURN, THIN = 4000, 1000, 3
+        out = run_chain(data, pr, n_iter=N_ITER, burn=BURN, thin=THIN, seed=0,
+                         verbose=True, print_every=200)
+
+        print("\n--- RESULTS ---")
+        print("retained draws:", len(out["K"]))
+        print("K_n distribution:", dict(zip(*np.unique(out["K"], return_counts=True))))
+        print("median K_n:", np.median(out["K"]), "| median M:", np.median(out["M"]))
+        print("split-merge accept rate:", out["sm_accept_rate"], "| trunc_hits:", out["trunc_hits"])
+        print("mean Lambda:", out["Lambda"].mean(), "| mean gamma:", out["gamma"].mean())
+
+        out_path = os.path.join(script_dir, "combined_model_real_draws.pkl")
+        with open(out_path, "wb") as f:
+            pickle.dump({"out": out, "patient_ids": d["patient_ids"], "block_names": d["block_names"],
+                         "cat_names": d["cat_names"], "m_levels": m_levels, "prior": pr}, f)
+        print(f"Saved posterior draws to {out_path}")
+
+    else:
+        print(f"No dataset1/2/3.txt found in {script_dir} -- running the synthetic sanity check instead.")
+        rng = np.random.default_rng(42)
+        n = 60
+        true_labels = rng.integers(0, 3, n)
+        centres = np.array([[-3.0, -3.0], [0.0, 3.0], [3.0, -1.0]])
+        X1 = centres[true_labels] + rng.standard_normal((n, 2)) * 0.5
+        X2 = rng.standard_normal((n, 1)) * 0.3 + (true_labels[:, None] == 1) * 2.0
+
+        true_modes = np.array([[0, 1], [1, 0], [0, 0]])
+        m_levels = [2, 2]
+        C = np.zeros((n, 2), int)
+        for j in range(2):
+            flip = rng.random(n) < 0.15
+            C[:, j] = np.where(flip, 1 - true_modes[true_labels, j], true_modes[true_labels, j])
+
+        data = Data(X=[X1, X2], C=C, m_levels=m_levels)
+        pr = Prior(H=15)
+        set_repulsive_hparams(pr, np.concatenate([X1, X2], axis=1))
+        print(f"(repulsive: delta={pr.delta:.3f}, alpha={pr.alpha:.4f})")
+        out = run_chain(data, pr, n_iter=800, burn=200, thin=2, seed=1, verbose=True, print_every=100)
+        print(f"retained draws: {len(out['K'])}")
+        print(f"median K_n: {np.median(out['K']):.1f} (true number of groups: 3)")
+        print(f"median M: {np.median(out['M']):.1f}")
+        print(f"split-merge acceptance rate: {out['sm_accept_rate']:.3f}")
+        print(f"truncation hits: {out['trunc_hits']} (should be 0)")
+        print(f"mean Lambda: {out['Lambda'].mean():.2f}, mean gamma: {out['gamma'].mean():.2f}")
+        print("Sanity check passed: everything runs end-to-end in one file." if len(out["K"]) > 0 else "FAILED")
